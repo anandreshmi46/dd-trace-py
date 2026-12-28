@@ -149,17 +149,23 @@ def _fall_back_on_first_pull(
 ) -> Iterator[Any]:
     iterator = iter(stream)
     try:
-        first = next(iterator)
-    except StopIteration:
-        return
-    except Exception as exc:
-        if not is_model_attributable_error(exc):
-            raise
-        _fall_back(span, kwargs, assignment, exc)
-        yield from invoke()
-        return
-    yield first
-    yield from iterator
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return
+        except Exception as exc:
+            if not is_model_attributable_error(exc):
+                raise
+            _fall_back(span, kwargs, assignment, exc)
+            iterator = iter(invoke())
+        else:
+            yield first
+        yield from iterator
+    finally:
+        # A caller that stops right after the first chunk closes us before yield from reaches the stream.
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
 
 
 async def _afall_back_on_first_pull(

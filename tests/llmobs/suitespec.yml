@@ -313,6 +313,7 @@ suites:
       - '@openfeature'
       - '@openai'
       - '@langchain'
+      - ddtrace/contrib/_events/llm.py
       - tests/llmobs/*
       - tests/cassettes/anthropic/*
       - tests/cassettes/azure_openai/*

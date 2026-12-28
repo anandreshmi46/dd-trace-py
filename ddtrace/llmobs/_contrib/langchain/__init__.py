@@ -78,6 +78,9 @@ def _on_request_send(event: LlmRequestSendEvent) -> None:
     if _enabled_integration() is None:
         return
     span, instance, kwargs = event.span, event.instance, event.request_kwargs
+    if _handed_off_from_stream(span, instance):
+        # stream() hands off to invoke() when the model doesn't stream; the stream already took part.
+        return
     if LLMObs._integration_is_enabled("openai") or span._get_ctx_item(PROXY_REQUEST) is True:
         return
     if getattr(instance, "_llm_type", None) not in _OPENAI_LLM_TYPES:
@@ -99,7 +102,26 @@ def _on_request_send(event: LlmRequestSendEvent) -> None:
         wrap: Any = astream_with_assignment if event.is_async else stream_with_assignment
     else:
         wrap = acall_with_assignment if event.is_async else call_with_assignment
+    if event.stream:
+        span._set_ctx_item(_STREAMING_MODEL_KEY, instance)
     event.invoke = functools.partial(wrap, span, kwargs, provider=OPENAI)
+
+
+# The model whose stream takes part in sending, on that stream's span.
+_STREAMING_MODEL_KEY = "_llmobs.model_ab.langchain_streaming_model"
+
+
+def _handed_off_from_stream(span: Any, instance: Any) -> bool:
+    """Whether this call is the invoke() that an enclosing stream() of the same model handed off to.
+
+    Other model calls made while the stream runs, such as one from a callback, are independent requests.
+    """
+    parent = span._parent
+    while parent is not None:
+        if parent._get_ctx_item(_STREAMING_MODEL_KEY) is instance:
+            return True
+        parent = parent._parent
+    return False
 
 
 def _client_base_url(instance: Any, is_async: bool) -> Optional[str]:

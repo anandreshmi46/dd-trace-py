@@ -7,17 +7,21 @@ LLM span agree.
 """
 
 import asyncio
+import functools
 
 import pytest
 
 import ddtrace
+from ddtrace.llmobs._model_ab.call import _fall_back_on_first_pull
 from tests.llmobs._model_ab_utils import ORIGINAL
 from tests.llmobs._model_ab_utils import REPLACEMENT
 from tests.llmobs._model_ab_utils import CapturedRequests
 from tests.llmobs._model_ab_utils import ProviderError
+from tests.llmobs._model_ab_utils import create_model_ab_flag
 from tests.llmobs._model_ab_utils import openai_httpx
 from tests.llmobs._model_ab_utils import recording_transport
 from tests.llmobs.test_model_ab import EXPERIMENT_ID
+from tests.llmobs.test_model_ab import FLAG_KEY
 from tests.llmobs.test_model_ab import ddtrace_global_config  # noqa: F401
 from tests.llmobs.test_model_ab import deliver
 from tests.llmobs.test_model_ab import model_ab_enabled  # noqa: F401
@@ -132,14 +136,16 @@ def test_openai_span_swaps_once_when_both_are_traced(path, experiment, llmobs, l
     assert ab_fields(workflow) == {}
 
 
-def test_completion_llm_swaps_the_model(langchain_only, experiment, llmobs, llmobs_events, captured):
+@pytest.mark.parametrize("path", PATHS)
+def test_completion_llm_swaps_the_model(path, langchain_only, experiment, llmobs, llmobs_events, captured):
     deliver(swap_flag(original="gpt-3.5-turbo-instruct", allocation_key="experiment-" + EXPERIMENT_ID))
 
-    langchain_openai.OpenAI(model="gpt-3.5-turbo-instruct", **_clients(captured)).invoke("Hello")
+    run(langchain_openai.OpenAI(model="gpt-3.5-turbo-instruct", **_clients(captured)), path)
 
     assert captured.models == [REPLACEMENT]
     [span] = llm_spans(llmobs_events)
-    assert ab_fields(span)["ab_base_model"] == "gpt-3.5-turbo-instruct"
+    assert span["meta"]["model_name"] == REPLACEMENT
+    assert ab_fields(span) == {"ab_base_model": "gpt-3.5-turbo-instruct", "ab_experiment_id": EXPERIMENT_ID}
 
 
 def test_bound_model_is_the_one_assigned(langchain_only, experiment, llmobs, llmobs_events, captured):
@@ -151,22 +157,47 @@ def test_bound_model_is_the_one_assigned(langchain_only, experiment, llmobs, llm
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_falls_back_when_the_assigned_model_fails(path, langchain_only, experiment, llmobs, llmobs_events):
+def test_bound_model_fallback_records_the_model_sent(path, langchain_only, experiment, llmobs, llmobs_events):
     captured = CapturedRequests(fail_models={REPLACEMENT: ProviderError.model_not_found(REPLACEMENT)})
 
-    run(chat_model(captured), path)
+    run(chat_model(captured, model="gpt-4.1").bind(model=ORIGINAL), path)
 
     assert captured.models == [REPLACEMENT, ORIGINAL]
     [span] = llm_spans(llmobs_events)
     assert span["meta"]["model_name"] == ORIGINAL
-    assert ab_fields(span) == {
-        "ab_base_model": ORIGINAL,
-        "ab_experiment_id": EXPERIMENT_ID,
-        "ab_error": "model_not_found",
-    }
 
 
-@pytest.mark.parametrize("path", ["invoke", "stream"])
+@pytest.mark.parametrize("path", ["stream", "astream"])
+def test_stream_handed_off_to_invoke_swaps_once(path, langchain_only, experiment, llmobs, llmobs_events, captured):
+    # A model that doesn't stream makes stream() call invoke(), which is traced as a nested call.
+    run(chat_model(captured, disable_streaming=True), path)
+
+    assert captured.models == [REPLACEMENT]
+    took_part = [span for span in llm_spans(llmobs_events) if ab_fields(span)]
+    assert [ab_fields(span) for span in took_part] == [{"ab_base_model": ORIGINAL, "ab_experiment_id": EXPERIMENT_ID}]
+
+
+def test_stream_closed_after_the_first_chunk_closes_the_model_stream(langchain_only, experiment, llmobs):
+    # A caller that stops after the first chunk closes the wrapper before it reaches yield from.
+    closed = []
+
+    def model_stream():
+        try:
+            yield "first"
+            yield "second"
+        finally:
+            closed.append(True)
+
+    held = model_stream()  # Held here, so only an explicit close (not refcounting) closes it.
+    with ddtrace.tracer.trace("langchain.request") as span:
+        chunks = _fall_back_on_first_pull(span, {"model": REPLACEMENT}, None, held, model_stream)
+        assert next(chunks) == "first"
+        chunks.close()
+
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("path", PATHS)
 def test_error_unrelated_to_the_model_propagates(path, langchain_only, experiment, llmobs, llmobs_events):
     captured = CapturedRequests(fail_models={REPLACEMENT: ProviderError.invalid_api_key()})
 
@@ -190,8 +221,61 @@ def test_ineligible_calls_are_not_swapped(kwargs, langchain_only, experiment, ll
     assert ab_fields(llm_spans(llmobs_events)[0]) == {}
 
 
-def test_no_experiment_records_only_the_base_model(langchain_only, model_ab_enabled, llmobs, llmobs_events, captured):  # noqa: F811
-    run(chat_model(captured), "stream")
+@pytest.fixture
+def model_kwarg_sent(monkeypatch):
+    """Whether each call that reaches ChatOpenAI carries a model kwarg; LangChain keys its LLM cache on these."""
+    sent = []
+    for method in ("_generate", "_agenerate", "_stream", "_astream"):
+        original = getattr(langchain_openai.ChatOpenAI, method)
+
+        # wraps keeps the signature visible, so LangChain still passes run_manager as in production.
+        @functools.wraps(original)
+        def recording(self, *args, _original=original, **kwargs):
+            sent.append("model" in kwargs)
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(langchain_openai.ChatOpenAI, method, recording)
+    return sent
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_no_experiment_records_only_the_base_model(
+    path,
+    langchain_only,
+    model_ab_enabled,  # noqa: F811
+    llmobs,
+    llmobs_events,
+    captured,
+    model_kwarg_sent,
+):
+    run(chat_model(captured), path)
 
     assert captured.models == [ORIGINAL]
     assert ab_fields(llm_spans(llmobs_events)[0]) == {"ab_base_model": ORIGINAL}
+    # An unswapped call goes as the application made it.
+    assert model_kwarg_sent == [False]
+
+
+def test_control_arm_sends_the_call_unchanged(
+    langchain_only,
+    model_ab_enabled,  # noqa: F811
+    llmobs,
+    captured,
+    model_kwarg_sent,
+):
+    deliver(create_model_ab_flag(FLAG_KEY, ORIGINAL, {"control": None}))
+
+    run(chat_model(captured), "invoke")
+
+    assert captured.models == [ORIGINAL]
+    assert model_kwarg_sent == [False]
+
+
+def test_fallback_sends_the_call_unchanged(langchain_only, experiment, llmobs, model_kwarg_sent):
+    captured = CapturedRequests(fail_models={REPLACEMENT: ProviderError.model_not_found(REPLACEMENT)})
+
+    run(chat_model(captured), "invoke")
+
+    assert captured.models == [REPLACEMENT, ORIGINAL]
+    # The swapped attempt names its model; the fallback goes as the application made it.
+    assert model_kwarg_sent == [True, False]
