@@ -308,10 +308,11 @@ suites:
     paths:
       - '@bootstrap'
       - '@llmobs'
-      # The model A/B tests drive the real feature-flag provider and the real openai patch point,
-      # so a change to either must re-run this suite.
+      # The model A/B tests drive the real feature-flag provider and the real openai and langchain
+      # patch points, so a change to any of them must re-run this suite.
       - '@openfeature'
       - '@openai'
+      - '@langchain'
       - tests/llmobs/*
       - tests/cassettes/anthropic/*
       - tests/cassettes/azure_openai/*
@@ -332,9 +333,11 @@ suites:
         - name: llmobs
           python: ['3.9']
           dependencies: [vcrpy, openai, google-cloud-aiplatform, boto3, 'pytest-asyncio==0.21.1', pytest-xdist, langchain, pandas, 'openfeature-sdk>=0.8,<1']
+        # openai<3: openai 3 sends requests through its vendored httpx2, which vcrpy doesn't intercept,
+        # so the cassette-based tests would reach the network. langchain-openai would otherwise pull openai 3.
         - name: llmobs
           python: ['3.10', '3.11', '3.12', '3.13']
-          dependencies: [vcrpy, openai, google-cloud-aiplatform, boto3, 'pytest-asyncio==0.21.1', pytest-xdist, langchain, pandas, 'openfeature-sdk>=0.8,<1', deepeval, 'pydantic-evals>=1.31']
+          dependencies: [vcrpy, 'openai<3', google-cloud-aiplatform, boto3, 'pytest-asyncio==0.21.1', pytest-xdist, langchain, langchain-openai, pandas, 'openfeature-sdk>=0.8,<1', deepeval, 'pydantic-evals>=1.31']
         - name: llmobs
           python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
           dependencies: ['pydantic~=1.10', pytest-xdist]

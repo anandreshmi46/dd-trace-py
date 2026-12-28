@@ -1,0 +1,6 @@
+---
+features:
+  - |
+    LLM Observability: Model A/B Online Experiments now also apply to LangChain ``ChatOpenAI`` and
+    ``OpenAI`` calls, streamed or not, when the OpenAI integration is not enabled. With the OpenAI
+    integration enabled, the OpenAI integration makes the swap, as before.
