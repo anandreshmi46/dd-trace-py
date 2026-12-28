@@ -19,6 +19,7 @@ from tests.llmobs._model_ab_utils import CapturedRequests
 from tests.llmobs._model_ab_utils import ProviderError
 from tests.llmobs._model_ab_utils import create_model_ab_flag
 from tests.llmobs._model_ab_utils import openai_httpx
+from tests.llmobs._model_ab_utils import path_model
 from tests.llmobs._model_ab_utils import recording_transport
 from tests.llmobs.test_model_ab import EXPERIMENT_ID
 from tests.llmobs.test_model_ab import FLAG_KEY
@@ -27,6 +28,7 @@ from tests.llmobs.test_model_ab import deliver
 from tests.llmobs.test_model_ab import model_ab_enabled  # noqa: F401
 from tests.llmobs.test_model_ab import reset_feature_flag_state  # noqa: F401
 from tests.llmobs.test_model_ab import swap_flag
+from tests.utils import override_global_config
 
 
 langchain_openai = pytest.importorskip("langchain_openai")
@@ -190,7 +192,7 @@ def test_stream_closed_after_the_first_chunk_closes_the_model_stream(langchain_o
 
     held = model_stream()  # Held here, so only an explicit close (not refcounting) closes it.
     with ddtrace.tracer.trace("langchain.request") as span:
-        chunks = _fall_back_on_first_pull(span, {"model": REPLACEMENT}, None, held, model_stream)
+        chunks = _fall_back_on_first_pull(span, {"model": REPLACEMENT}, None, held, model_stream, "openai")
         assert next(chunks) == "first"
         chunks.close()
 
@@ -279,3 +281,142 @@ def test_fallback_sends_the_call_unchanged(langchain_only, experiment, llmobs, m
     assert captured.models == [REPLACEMENT, ORIGINAL]
     # The swapped attempt names its model; the fallback goes as the application made it.
     assert model_kwarg_sent == [True, False]
+
+
+# ---------------------------------------------------------------------------
+# Azure OpenAI: the swap is eligible only when the body's model selects the deployment
+# ---------------------------------------------------------------------------
+
+AZURE_ENDPOINT = "https://test-resource.openai.azure.com/"
+DEPLOYMENT = "gpt-35-deployment"
+OTHER_DEPLOYMENT = "gpt-4o-mini-deployment"
+
+
+@pytest.fixture
+def azure_experiment(model_ab_enabled):  # noqa: F811
+    deliver(swap_flag(original=DEPLOYMENT, replacement=OTHER_DEPLOYMENT, allocation_key="experiment-" + EXPERIMENT_ID))
+
+
+def azure_chat_model(captured, **kwargs):
+    kwargs.setdefault("model", DEPLOYMENT)
+    return langchain_openai.AzureChatOpenAI(
+        azure_endpoint=AZURE_ENDPOINT, api_version="2024-10-21", **_clients(captured, **kwargs)
+    )
+
+
+def deployments(captured):
+    """The deployment each request was routed to: Azure reads it from the URL, not the body."""
+    return [path_model(url, body) for url, body in captured.requests]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_azure_langchain_span_swaps_the_deployment(
+    path, langchain_only, azure_experiment, llmobs, llmobs_events, captured
+):
+    model = azure_chat_model(captured)
+
+    run(model, path)
+
+    assert deployments(captured) == [OTHER_DEPLOYMENT]
+    [span] = llm_spans(llmobs_events)
+    assert span["meta"]["model_name"] == OTHER_DEPLOYMENT
+    assert ab_fields(span) == {"ab_base_model": DEPLOYMENT, "ab_experiment_id": EXPERIMENT_ID}
+    assert model.model_name == DEPLOYMENT
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_azure_openai_span_swaps_once_when_both_are_traced(path, azure_experiment, llmobs, llmobs_events, captured):
+    run(azure_chat_model(captured), path)
+
+    assert deployments(captured) == [OTHER_DEPLOYMENT]
+    [span] = llm_spans(llmobs_events)
+    assert span["name"].startswith("AzureOpenAI.")
+    assert ab_fields(span) == {"ab_base_model": DEPLOYMENT, "ab_experiment_id": EXPERIMENT_ID}
+    [workflow] = [event for event in llmobs_events if event["meta"]["span"]["kind"] == "workflow"]
+    assert ab_fields(workflow) == {}
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_azure_sdk_call_swaps_the_deployment(is_async, azure_experiment, llmobs, llmobs_events, captured):
+    import openai
+
+    httpx = openai_httpx()
+    options = dict(azure_endpoint=AZURE_ENDPOINT, api_version="2024-10-21", api_key="<not-a-real-key>", max_retries=0)
+    messages = [{"role": "user", "content": "Hello"}]
+    if is_async:
+        client = openai.AsyncAzureOpenAI(
+            http_client=httpx.AsyncClient(transport=recording_transport(httpx, captured)), **options
+        )
+        asyncio.run(client.chat.completions.create(model=DEPLOYMENT, messages=messages))
+    else:
+        client = openai.AzureOpenAI(http_client=httpx.Client(transport=recording_transport(httpx, captured)), **options)
+        client.chat.completions.create(model=DEPLOYMENT, messages=messages)
+
+    assert deployments(captured) == [OTHER_DEPLOYMENT]
+    [span] = llm_spans(llmobs_events)
+    assert span["meta"]["model_name"] == OTHER_DEPLOYMENT
+    assert ab_fields(span) == {"ab_base_model": DEPLOYMENT, "ab_experiment_id": EXPERIMENT_ID}
+
+
+DEPLOYMENT_NOT_FOUND = ProviderError(
+    404, {"error": {"code": "DeploymentNotFound", "message": "The API deployment for this resource does not exist."}}
+)
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_azure_missing_deployment_falls_back(path, langchain_only, azure_experiment, llmobs, llmobs_events):
+    captured = CapturedRequests(fail_models={OTHER_DEPLOYMENT: DEPLOYMENT_NOT_FOUND})
+
+    run(azure_chat_model(captured), path)
+
+    assert deployments(captured) == [OTHER_DEPLOYMENT, DEPLOYMENT]
+    [span] = llm_spans(llmobs_events)
+    assert span["meta"]["model_name"] == DEPLOYMENT
+    assert ab_fields(span) == {
+        "ab_base_model": DEPLOYMENT,
+        "ab_experiment_id": EXPERIMENT_ID,
+        "ab_error": "DeploymentNotFound",
+    }
+
+
+@pytest.mark.parametrize(
+    "error", [ProviderError.invalid_api_key(), ProviderError.connection_failed()], ids=["auth", "connection"]
+)
+@pytest.mark.parametrize("path", PATHS)
+def test_azure_error_unrelated_to_the_deployment_propagates(
+    path, error, langchain_only, azure_experiment, llmobs, llmobs_events
+):
+    captured = CapturedRequests(fail_models={OTHER_DEPLOYMENT: error})
+
+    with pytest.raises(Exception):
+        run(azure_chat_model(captured), path)
+
+    assert deployments(captured) == [OTHER_DEPLOYMENT]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # The deployment is in the URL, so a swapped body model would be ignored but still recorded.
+        pytest.param({"azure_endpoint": AZURE_ENDPOINT, "azure_deployment": DEPLOYMENT}, id="azure_deployment"),
+        pytest.param({"base_url": AZURE_ENDPOINT + "openai/deployments/" + DEPLOYMENT}, id="base_url"),
+    ],
+)
+def test_azure_deployment_in_url_is_not_swapped(
+    kwargs, langchain_only, azure_experiment, llmobs, llmobs_events, captured
+):
+    model = langchain_openai.AzureChatOpenAI(api_version="2024-10-21", **_clients(captured, model=DEPLOYMENT, **kwargs))
+
+    run(model, "invoke")
+
+    assert deployments(captured) == [DEPLOYMENT]
+    assert captured.requests[0][1]["model"] == DEPLOYMENT
+    assert ab_fields(llm_spans(llmobs_events)[0]) == {}
+
+
+def test_azure_with_model_ab_disabled_is_untouched(langchain_only, azure_experiment, llmobs, llmobs_events, captured):
+    with override_global_config({"_llmobs_model_ab_enabled": False}):
+        run(azure_chat_model(captured), "invoke")
+
+    assert deployments(captured) == [DEPLOYMENT]
+    assert ab_fields(llm_spans(llmobs_events)[0]) == {}

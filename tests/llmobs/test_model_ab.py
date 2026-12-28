@@ -22,6 +22,7 @@ from unittest import mock
 
 import pytest
 
+from ddtrace.internal.settings._core import ValueSource
 import ddtrace.internal.settings.openfeature as ffe_settings
 from ddtrace.llmobs._constants import LLMOBS_STRUCT
 from ddtrace.llmobs._model_ab import flag_key_for_ml_app
@@ -109,11 +110,25 @@ def reset_feature_flag_state():
         pass
 
 
+@contextmanager
+def remote_config_flag_source():
+    """Flags load as if DD_FEATURE_FLAGS_CONFIGURATION_SOURCE=remote_config were set.
+
+    Tests deliver flags locally; the default agentless source would poll Datadog's CDN from a background thread.
+    """
+    config = ffe_settings.config
+    with (
+        mock.patch.object(config, "configuration_source", ffe_settings.REMOTE_CONFIG),
+        mock.patch.dict(config._value_source, {ffe_settings._SOURCE_ENV: ValueSource.ENV_VAR}),
+    ):
+        assert ffe_settings.resolve_configuration_source(config) == ffe_settings.REMOTE_CONFIG
+        yield
+
+
 @pytest.fixture
 def model_ab_enabled():
-    with override_global_config({"_llmobs_model_ab_enabled": True}):
-        with mock.patch.object(ffe_settings.config, "experimental_flagging_provider_enabled", True):
-            yield
+    with override_global_config({"_llmobs_model_ab_enabled": True}), remote_config_flag_source():
+        yield
 
 
 @pytest.fixture
@@ -743,9 +758,17 @@ class TestEligibility:
             # Hosts that only look like OpenAI's API host.
             ("https://api.openai.com.example.com/v1", False),
             ("https://notapi.openai.com/v1", False),
-            # Azure's "model" is a deployment name, so a swapped-in value may name no deployment at
-            # all. Ineligible for v1.
-            ("https://test.openai.azure.com/openai", False),
+            # Azure OpenAI routes by deployment. With none in the base URL, the SDK puts the body's model
+            # in the URL, so the swap selects the deployment.
+            ("https://test.openai.azure.com/openai", True),
+            ("https://test.openai.azure.com/openai/", True),
+            ("https://test.cognitiveservices.azure.com/openai/", True),
+            # With a deployment in the base URL, a swapped model would be ignored but still recorded.
+            ("https://test.openai.azure.com/openai/deployments/gpt-35/", False),
+            ("https://test.openai.azure.com/openai/deployments/gpt-35", False),
+            # Hosts that only look like Azure's, and gateways in front of it.
+            ("https://test.openai.azure.com.example.com/openai", False),
+            ("https://my-gateway.azure-api.net/openai", False),
             # Anthropic is not supported: the fallback reads OpenAI's error responses.
             ("https://api.anthropic.com", False),
             # An OpenAI-compatible endpoint is not enough: we cannot know which models a proxy
