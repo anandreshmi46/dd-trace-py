@@ -130,7 +130,6 @@ def test_gc_monitor_profiler_stats() -> None:
         "gc_gc_stats_time_us",
         "gc_get_objects_time_us",
         "gc_type_scan_time_us",
-        "gc_survivor_update_time_us",
         "gc_name_resolve_time_us",
         "gc_serialize_time_us",
     )

@@ -36,6 +36,7 @@ _COUNTER_METRICS: list[tuple[str, str]] = [
     ("gc_name_resolve_time_us", "gc.name_resolve_time_us"),
     ("gc_serialize_time_us", "gc.serialize_time_us"),
     ("gc_snapshot_count", "gc.snapshot_count"),
+    ("gc_snapshot_truncated_count", "gc.snapshot_truncated_count"),
     ("gc_snapshot_wall_time_us", "gc.snapshot_wall_time_us"),
     ("gc_survivor_update_time_us", "gc.survivor_update_time_us"),
     ("gc_type_scan_time_us", "gc.type_scan_time_us"),
@@ -50,6 +51,8 @@ _COUNTER_METRICS: list[tuple[str, str]] = [
 
 _GAUGE_METRICS: list[tuple[str, str]] = [
     ("asyncio_task_count", "stack.asyncio_task_count"),
+    ("gc_edge_count", "gc.edge_count"),
+    ("gc_object_count", "gc.object_count"),
     ("greenlet_count", "stack.greenlet_count"),
     ("heap_tracker_cap_drops", "memalloc.heap.cap_drops"),
     ("heap_tracker_count", "memalloc.heap.tracker_size"),

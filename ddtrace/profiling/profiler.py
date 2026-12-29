@@ -622,10 +622,7 @@ class _ProfilerInstance(service.Service):
                 try:
                     gc_monitor.start(
                         interval_ms=profiling_config.gc.interval_s * 1000,
-                        survivor_threshold=profiling_config.gc.survivor_threshold,
-                        top_n=profiling_config.gc.top_n,
                         referrers_enabled=profiling_config.gc.referrers_enabled,
-                        max_depth=profiling_config.gc.max_depth,
                     )
                     LOG.debug("GC monitor started (interval=%ds)", profiling_config.gc.interval_s)
                 except Exception:
